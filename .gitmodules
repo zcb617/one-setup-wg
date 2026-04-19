@@ -4,3 +4,6 @@
 [submodule "vendor/phantun"]
 	path = vendor/phantun
 	url = git@github.com:zcb617/phantun-include-nettools.git
+[submodule "vendor/phantun-client-win"]
+	path = vendor/phantun-client-win
+	url = https://github.com/zcb617/phantun-client-win.git
