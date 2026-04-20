@@ -616,11 +616,8 @@ EOF
   phantun:
     image: zcb617/phantun:0.8.1
     container_name: phantun
-    cap_add:
-      - NET_ADMIN
+    privileged: true
     network_mode: host
-    devices:
-      - /dev/net/tun:/dev/net/tun
     environment:
       - USE_IPTABLES_NFT_BACKEND=0
       - RUST_LOG=INFO
