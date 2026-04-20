@@ -609,6 +609,15 @@ services:
       - "${WEB_PORT}:8080"
     volumes:
       - ./wireguard/config:/config
+EOF
+
+    if [ "${DNSCRYPT_ENABLE}" = "y" ]; then
+        cat >> "${DEPLOY_DIR}/docker-compose.yml" << EOF
+      - ./dnscrypt/keys:/config/dnscrypt/keys:ro
+EOF
+    fi
+
+    cat >> "${DEPLOY_DIR}/docker-compose.yml" << EOF
     restart: unless-stopped
     depends_on:
       - wireguard
