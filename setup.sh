@@ -34,6 +34,7 @@ DEFAULT_PEER_ALLOWED_IPS="0.0.0.0/0"
 DEFAULT_DNSCRYPT_ENABLE="n"
 DEFAULT_DNSCRYPT_NAME="dns.local"
 DEFAULT_DNSCRYPT_PORT="5443"
+DEFAULT_DNSCRYPT_UPSTREAM="8.8.8.8"
 
 # ========================= 颜色输出 =========================
 RED='\033[0;31m'
@@ -101,9 +102,11 @@ interactive_setup() {
     if [ "${DNSCRYPT_ENABLE}" = "y" ]; then
         DNSCRYPT_NAME=$(read_input "DNSCrypt Provider Name" "$DEFAULT_DNSCRYPT_NAME")
         DNSCRYPT_PORT=$(read_input "DNSCrypt 监听端口" "$DEFAULT_DNSCRYPT_PORT")
+        DNSCRYPT_UPSTREAM=$(read_input "DNSCrypt 上游 DNS" "$DEFAULT_DNSCRYPT_UPSTREAM")
     else
         DNSCRYPT_NAME=""
         DNSCRYPT_PORT=""
+        DNSCRYPT_UPSTREAM=""
     fi
 
     DEPLOY_DIR=$(read_input "部署目录" "$DEFAULT_DEPLOY_DIR")
@@ -137,6 +140,7 @@ interactive_setup() {
     fi
     if [ "${DNSCRYPT_ENABLE}" = "y" ]; then
         echo "  DNSCrypt:         启用 (${DNSCRYPT_NAME} @ ${WG_SERVER_IP}:${DNSCRYPT_PORT})"
+        echo "  DNSCrypt 上游:    ${DNSCRYPT_UPSTREAM}"
     else
         echo "  DNSCrypt:         未启用"
     fi
@@ -1076,6 +1080,21 @@ main() {
             log_info "DNSCrypt 密钥已生成: ${dnscrypt_keys}"
         else
             log_info "DNSCrypt 密钥已存在，跳过初始化"
+        fi
+
+        # 配置 DNSCrypt 上游 DNS
+        local dnscrypt_toml="${dnscrypt_keys}/encrypted-dns.toml"
+        if [ -f "${dnscrypt_toml}" ]; then
+            if grep -q '^\[upstream\]' "${dnscrypt_toml}"; then
+                sed -i "s/servers = \\[.*\\]/servers = [\\"${DNSCRYPT_UPSTREAM}:53\\"]/" "${dnscrypt_toml}"
+            else
+                cat >> "${dnscrypt_toml}" << EOF
+
+[upstream]
+servers = ["${DNSCRYPT_UPSTREAM}:53"]
+EOF
+            fi
+            log_info "DNSCrypt 上游 DNS 已配置: ${DNSCRYPT_UPSTREAM}"
         fi
     fi
 
