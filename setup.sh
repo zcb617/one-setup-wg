@@ -598,7 +598,7 @@ services:
     restart: unless-stopped
 
   wg-gen-web:
-    image: wg-gen-web:0.0.2
+    image: zcb617/wg-gen-web:0.0.3
     container_name: wg-gen-web
     environment:
       - WG_CONF_DIR=/config
@@ -925,10 +925,10 @@ load_images() {
         missing_images+=("james/wg-api:latest|wg-api.tar")
     fi
 
-    if docker image inspect "wg-gen-web:0.0.2" &>/dev/null; then
-        log_info "wg-gen-web:0.0.2 已存在"
+    if docker image inspect "zcb617/wg-gen-web:0.0.3" &>/dev/null; then
+        log_info "zcb617/wg-gen-web:0.0.3 已存在"
     else
-        missing_images+=("wg-gen-web:0.0.2|wg-gen-web.tar")
+        missing_images+=("zcb617/wg-gen-web:0.0.3|wg-gen-web.tar")
     fi
 
     if docker image inspect "one-step-wg:0.0.3" &>/dev/null; then
@@ -998,7 +998,7 @@ load_images() {
             local tag=""
             case "$tar" in
                 wg-api.tar) tag="james/wg-api:latest" ;;
-                wg-gen-web.tar) tag="wg-gen-web:0.0.2" ;;
+                wg-gen-web.tar) tag="zcb617/wg-gen-web:0.0.3" ;;
                 one-step-wg.tar) tag="one-step-wg:0.0.3" ;;
                 phantun.tar) tag="zcb617/phantun:0.8.1" ;;
                 dnscrypt-server.tar) tag="jedisct1/dnscrypt-server:latest" ;;
