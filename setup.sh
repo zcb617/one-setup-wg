@@ -26,6 +26,7 @@ DEFAULT_ADMIN_PASS="admin"
 # Phantun UDP-to-TCP obfuscation（默认关闭）
 DEFAULT_PHANTUN_ENABLE="n"
 DEFAULT_PHANTUN_PORT="25115"
+DEFAULT_PHANTUN_CLIENT_LOCAL="127.0.0.1:18181"
 
 # 客户端默认 AllowedIPs
 DEFAULT_PEER_ALLOWED_IPS="0.0.0.0/0"
@@ -93,8 +94,10 @@ interactive_setup() {
     PHANTUN_ENABLE=$(echo "$PHANTUN_ENABLE" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
     if [ "${PHANTUN_ENABLE}" = "y" ]; then
         PHANTUN_PORT=$(read_input "Phantun TCP 监听端口" "$DEFAULT_PHANTUN_PORT")
+        PHANTUN_CLIENT_LOCAL=$(read_input "Phantun 客户端本地地址" "$DEFAULT_PHANTUN_CLIENT_LOCAL")
     else
         PHANTUN_PORT=""
+        PHANTUN_CLIENT_LOCAL=""
     fi
 
     DNSCRYPT_ENABLE=$(read_input "启用 DNSCrypt (y/n)" "$DEFAULT_DNSCRYPT_ENABLE")
@@ -135,6 +138,7 @@ interactive_setup() {
     echo "  客户端 AllowedIPs: (共 $(echo "$PEER_ALLOWED_IPS" | tr ',' '\n' | wc -l) 条路由)"
     if [ "${PHANTUN_ENABLE}" = "y" ]; then
         echo "  Phantun:          启用 (TCP ${PHANTUN_PORT})"
+        echo "  Phantun 客户端:   ${PHANTUN_CLIENT_LOCAL}"
     else
         echo "  Phantun:          未启用"
     fi
@@ -404,12 +408,27 @@ generate_wg_configs() {
 EOF
 
     local server_external_ip
-    server_external_ip=$(curl -s ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')
+    # 优先获取 IPv4 地址
+    server_external_ip=$(curl -4s --max-time 5 ifconfig.me 2>/dev/null || curl -4s --max-time 5 ip.sb 2>/dev/null || hostname -I | awk '{print $1}')
+
+    # 格式化 endpoint：IPv6 需要加方括号
+    local server_endpoint
+    if [[ "$server_external_ip" =~ : ]]; then
+        server_endpoint="[${server_external_ip}]:${WG_PORT}"
+    else
+        server_endpoint="${server_external_ip}:${WG_PORT}"
+    fi
 
     local now
     now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
     # 1. 生成 server.json（wg-gen-web 的配置源）
+    # Phantun 启用时，客户端 Endpoint 指向本地代理地址
+    local peer_endpoint="${server_endpoint}"
+    if [ "${PHANTUN_ENABLE}" = "y" ]; then
+        peer_endpoint="${PHANTUN_CLIENT_LOCAL}"
+    fi
+
     local server_allowed_ips_json
     server_allowed_ips_json=$(ips_to_json_array "$PEER_ALLOWED_IPS")
     cat > "${config_dir}/server.json" << EOF
@@ -419,7 +438,7 @@ EOF
   "mtu": ${WG_MTU},
   "privateKey": "${server_privkey}",
   "publicKey": "${server_pubkey}",
-  "endpoint": "${server_external_ip}:${WG_PORT}",
+  "endpoint": "${peer_endpoint}",
   "persistentKeepalive": ${PEER_KEEPALIVE},
   "dns": ["${WG_DNS}"],
   "allowedips": ${server_allowed_ips_json},
