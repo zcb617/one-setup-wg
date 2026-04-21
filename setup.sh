@@ -577,7 +577,7 @@ generate_docker_compose() {
     cat > "${DEPLOY_DIR}/docker-compose.yml" << EOF
 services:
   wireguard:
-    image: one-step-wg:0.0.3
+    image: zcb617/one-step-wg:0.0.3
     container_name: wireguard
     cap_add:
       - NET_ADMIN
@@ -931,10 +931,10 @@ load_images() {
         missing_images+=("zcb617/wg-gen-web:0.0.3|wg-gen-web.tar")
     fi
 
-    if docker image inspect "one-step-wg:0.0.3" &>/dev/null; then
-        log_info "one-step-wg:0.0.3 已存在"
+    if docker image inspect "zcb617/one-step-wg:0.0.3" &>/dev/null; then
+        log_info "zcb617/one-step-wg:0.0.3 已存在"
     else
-        missing_images+=("one-step-wg:0.0.3|one-step-wg.tar")
+        missing_images+=("zcb617/one-step-wg:0.0.3|one-step-wg.tar")
     fi
 
     if [ "${PHANTUN_ENABLE}" = "y" ]; then
@@ -999,7 +999,7 @@ load_images() {
             case "$tar" in
                 wg-api.tar) tag="james/wg-api:latest" ;;
                 wg-gen-web.tar) tag="zcb617/wg-gen-web:0.0.3" ;;
-                one-step-wg.tar) tag="one-step-wg:0.0.3" ;;
+                one-step-wg.tar) tag="zcb617/one-step-wg:0.0.3" ;;
                 phantun.tar) tag="zcb617/phantun:0.8.1" ;;
                 dnscrypt-server.tar) tag="jedisct1/dnscrypt-server:latest" ;;
             esac
