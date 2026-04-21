@@ -1058,12 +1058,19 @@ main() {
 
     log_step "清理旧状态（避免重复启动冲突）..."
     if [ -x "${SCRIPT_DIR}/uninstall.sh" ]; then
-        log_info "执行卸载脚本..."
+        log_info "执行本地卸载脚本..."
         bash -x "${SCRIPT_DIR}/uninstall.sh" --force
     else
-        log_warn "未找到卸载脚本，尝试直接停止容器..."
-        (cd "$DEPLOY_DIR" 2>/dev/null && $COMPOSE_CMD down -v --remove-orphans 2>/dev/null) || true
-        ip link del wg0 2>/dev/null || true
+        local remote_uninstall="https://download.0573zzz.dpdns.org/uninstall.sh"
+        log_warn "本地未找到卸载脚本，尝试从 ${remote_uninstall} 下载..."
+        if curl -fsSL --max-time 10 "${remote_uninstall}" -o "${SCRIPT_DIR}/uninstall.sh" 2>/dev/null; then
+            chmod +x "${SCRIPT_DIR}/uninstall.sh"
+            bash -x "${SCRIPT_DIR}/uninstall.sh" --force
+        else
+            log_warn "下载卸载脚本失败，尝试直接停止容器..."
+            (cd "$DEPLOY_DIR" 2>/dev/null && $COMPOSE_CMD down -v --remove-orphans 2>/dev/null) || true
+            ip link del wg0 2>/dev/null || true
+        fi
     fi
 
     log_step "生成配置文件..."
