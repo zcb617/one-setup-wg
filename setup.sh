@@ -383,14 +383,14 @@ generate_wg_configs() {
 
     # 生成服务器密钥对（使用容器内 wg 工具，宿主机无需安装 wireguard-tools）
     local server_privkey server_pubkey
-    server_privkey=$(docker run --rm zcb617/one-step-wg:0.0.3 wg genkey)
-    server_pubkey=$(echo "$server_privkey" | docker run --rm -i zcb617/one-step-wg:0.0.3 wg pubkey)
+    server_privkey=$(docker run --rm --entrypoint wg zcb617/one-step-wg:0.0.3 genkey)
+    server_pubkey=$(echo "$server_privkey" | docker run --rm --entrypoint wg -i zcb617/one-step-wg:0.0.3 pubkey)
 
     # 生成初始客户端密钥对
     local client_privkey client_pubkey client_psk client_ip
-    client_privkey=$(docker run --rm zcb617/one-step-wg:0.0.3 wg genkey)
-    client_pubkey=$(echo "$client_privkey" | docker run --rm -i zcb617/one-step-wg:0.0.3 wg pubkey)
-    client_psk=$(docker run --rm zcb617/one-step-wg:0.0.3 wg genpsk)
+    client_privkey=$(docker run --rm --entrypoint wg zcb617/one-step-wg:0.0.3 genkey)
+    client_pubkey=$(echo "$client_privkey" | docker run --rm --entrypoint wg -i zcb617/one-step-wg:0.0.3 pubkey)
+    client_psk=$(docker run --rm --entrypoint wg zcb617/one-step-wg:0.0.3 genpsk)
     client_ip="${WG_SUBNET%.*}.2"
 
     # 保存密钥信息
