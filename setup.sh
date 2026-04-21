@@ -29,7 +29,7 @@ DEFAULT_PHANTUN_PORT="25115"
 DEFAULT_PHANTUN_CLIENT_LOCAL="127.0.0.1:18181"
 
 # 客户端默认 AllowedIPs
-DEFAULT_PEER_ALLOWED_IPS="0.0.0.0/0"
+DEFAULT_PEER_ALLOWED_IPS="0.0.0.0/1, 128.0.0.0/1"
 
 # DNSCrypt（默认关闭）
 DEFAULT_DNSCRYPT_ENABLE="n"
@@ -85,7 +85,7 @@ interactive_setup() {
     PEER_KEEPALIVE="25"
     PEER_ALLOWED_IPS="$DEFAULT_PEER_ALLOWED_IPS"
     # 追加服务器 wg0 IP
-    PEER_ALLOWED_IPS="${PEER_ALLOWED_IPS}, ${WG_SERVER_IP}/32"
+    PEER_ALLOWED_IPS="${WG_SERVER_IP}/32, ${PEER_ALLOWED_IPS}"
 
     ADMIN_USER=$(read_input "Web UI 用户名" "$DEFAULT_ADMIN_USER")
     ADMIN_PASS=$(read_input "Web UI 密码" "$DEFAULT_ADMIN_PASS")
@@ -387,14 +387,14 @@ generate_wg_configs() {
 
     # 生成服务器密钥对（使用容器内 wg 工具，宿主机无需安装 wireguard-tools）
     local server_privkey server_pubkey
-    server_privkey=$(docker run --rm --entrypoint wg zcb617/one-step-wg:0.0.3 genkey)
-    server_pubkey=$(echo "$server_privkey" | docker run --rm --entrypoint wg -i zcb617/one-step-wg:0.0.3 pubkey)
+    server_privkey=$(docker run --rm --entrypoint wg zcb617/one-step-wg:0.0.4 genkey)
+    server_pubkey=$(echo "$server_privkey" | docker run --rm --entrypoint wg -i zcb617/one-step-wg:0.0.4 pubkey)
 
     # 生成初始客户端密钥对
     local client_privkey client_pubkey client_psk client_ip
-    client_privkey=$(docker run --rm --entrypoint wg zcb617/one-step-wg:0.0.3 genkey)
-    client_pubkey=$(echo "$client_privkey" | docker run --rm --entrypoint wg -i zcb617/one-step-wg:0.0.3 pubkey)
-    client_psk=$(docker run --rm --entrypoint wg zcb617/one-step-wg:0.0.3 genpsk)
+    client_privkey=$(docker run --rm --entrypoint wg zcb617/one-step-wg:0.0.4 genkey)
+    client_pubkey=$(echo "$client_privkey" | docker run --rm --entrypoint wg -i zcb617/one-step-wg:0.0.4 pubkey)
+    client_psk=$(docker run --rm --entrypoint wg zcb617/one-step-wg:0.0.4 genpsk)
     client_ip="${WG_SUBNET%.*}.2"
 
     # 保存密钥信息
@@ -592,7 +592,7 @@ generate_docker_compose() {
     cat > "${DEPLOY_DIR}/docker-compose.yml" << EOF
 services:
   wireguard:
-    image: zcb617/one-step-wg:0.0.3
+    image: zcb617/one-step-wg:0.0.4
     container_name: wireguard
     cap_add:
       - NET_ADMIN
@@ -945,10 +945,10 @@ load_images() {
         missing_images+=("zcb617/wg-gen-web:0.0.3|wg-gen-web.tar")
     fi
 
-    if docker image inspect "zcb617/one-step-wg:0.0.3" &>/dev/null; then
-        log_info "zcb617/one-step-wg:0.0.3 已存在"
+    if docker image inspect "zcb617/one-step-wg:0.0.4" &>/dev/null; then
+        log_info "zcb617/one-step-wg:0.0.4 已存在"
     else
-        missing_images+=("zcb617/one-step-wg:0.0.3|one-step-wg.tar")
+        missing_images+=("zcb617/one-step-wg:0.0.4|one-step-wg.tar")
     fi
 
     if [ "${PHANTUN_ENABLE}" = "y" ]; then
@@ -1013,7 +1013,7 @@ load_images() {
             case "$tar" in
                 wg-api.tar) tag="james/wg-api:latest" ;;
                 wg-gen-web.tar) tag="zcb617/wg-gen-web:0.0.3" ;;
-                one-step-wg.tar) tag="zcb617/one-step-wg:0.0.3" ;;
+                one-step-wg.tar) tag="zcb617/one-step-wg:0.0.4" ;;
                 phantun.tar) tag="zcb617/phantun:0.8.1" ;;
                 dnscrypt-server.tar) tag="jedisct1/dnscrypt-server:latest" ;;
             esac
@@ -1119,16 +1119,9 @@ main() {
         # 配置 DNSCrypt 上游 DNS
         local dnscrypt_toml="${dnscrypt_keys}/encrypted-dns.toml"
         if [ -f "${dnscrypt_toml}" ]; then
-            if grep -q '^\[upstream\]' "${dnscrypt_toml}"; then
-                sed -i "s/servers = \\[.*\\]/servers = [\\"${DNSCRYPT_UPSTREAM}:53\\"]/" "${dnscrypt_toml}"
-            else
-                cat >> "${dnscrypt_toml}" << EOF
-
-[upstream]
-servers = ["${DNSCRYPT_UPSTREAM}:53"]
-EOF
-            fi
-            log_info "DNSCrypt 上游 DNS 已配置: ${DNSCRYPT_UPSTREAM}"
+            # encrypted-dns.toml 使用 upstream_addr = "host:port" 格式
+            sed -i "s/^upstream_addr = .*/upstream_addr = \"${DNSCRYPT_UPSTREAM}:53\"/" "${dnscrypt_toml}"
+            log_info "DNSCrypt 上游 DNS 已配置: ${DNSCRYPT_UPSTREAM}:53"
         fi
     fi
 
