@@ -381,16 +381,16 @@ generate_wg_configs() {
     local config_dir="${DEPLOY_DIR}/wireguard/config"
     mkdir -p "$config_dir"
 
-    # 生成服务器密钥对
+    # 生成服务器密钥对（使用容器内 wg 工具，宿主机无需安装 wireguard-tools）
     local server_privkey server_pubkey
-    server_privkey=$(wg genkey)
-    server_pubkey=$(echo "$server_privkey" | wg pubkey)
+    server_privkey=$(docker run --rm zcb617/one-step-wg:0.0.3 wg genkey)
+    server_pubkey=$(echo "$server_privkey" | docker run --rm -i zcb617/one-step-wg:0.0.3 wg pubkey)
 
     # 生成初始客户端密钥对
     local client_privkey client_pubkey client_psk client_ip
-    client_privkey=$(wg genkey)
-    client_pubkey=$(echo "$client_privkey" | wg pubkey)
-    client_psk=$(wg genpsk)
+    client_privkey=$(docker run --rm zcb617/one-step-wg:0.0.3 wg genkey)
+    client_pubkey=$(echo "$client_privkey" | docker run --rm -i zcb617/one-step-wg:0.0.3 wg pubkey)
+    client_psk=$(docker run --rm zcb617/one-step-wg:0.0.3 wg genpsk)
     client_ip="${WG_SUBNET%.*}.2"
 
     # 保存密钥信息
@@ -1044,7 +1044,7 @@ main() {
         bash -x "${SCRIPT_DIR}/uninstall.sh" --force
     else
         log_warn "未找到卸载脚本，尝试直接停止容器..."
-        cd "$DEPLOY_DIR" && $COMPOSE_CMD down -v --remove-orphans 2>/dev/null || true
+        (cd "$DEPLOY_DIR" 2>/dev/null && $COMPOSE_CMD down -v --remove-orphans 2>/dev/null) || true
         ip link del wg0 2>/dev/null || true
     fi
 
