@@ -407,16 +407,12 @@ generate_wg_configs() {
 # 客户端 1 PSK: ${client_psk}
 EOF
 
-    local server_external_ip
-    # 优先获取 IPv4 地址
-    server_external_ip=$(curl -4s --max-time 5 ifconfig.me 2>/dev/null || curl -4s --max-time 5 ip.sb 2>/dev/null || hostname -I | awk '{print $1}')
-
     # 格式化 endpoint：IPv6 需要加方括号
     local server_endpoint
-    if [[ "$server_external_ip" =~ : ]]; then
-        server_endpoint="[${server_external_ip}]:${WG_PORT}"
+    if [[ "$SERVER_EXTERNAL_IP" =~ : ]]; then
+        server_endpoint="[${SERVER_EXTERNAL_IP}]:${WG_PORT}"
     else
-        server_endpoint="${server_external_ip}:${WG_PORT}"
+        server_endpoint="${SERVER_EXTERNAL_IP}:${WG_PORT}"
     fi
 
     local now
@@ -855,13 +851,12 @@ verify_deployment() {
 
     echo ""
     echo "  访问地址:"
-    echo "    Web UI: http://$(hostname -I | awk '{print $1}'):${WEB_PORT}"
-    echo "    wg-api: http://127.0.0.1:${API_PORT}"
+    echo "    Web UI: http://${SERVER_EXTERNAL_IP}:${WEB_PORT}"
     if [ "${PHANTUN_ENABLE}" = "y" ]; then
         echo ""
         echo "  Phantun 已启用:"
         echo "    TCP 端口: ${PHANTUN_PORT} (fake TCP -> UDP ${WG_PORT})"
-        echo "    客户端命令: phantun_client --local 127.0.0.1:${WG_PORT} --remote <服务器IP>:${PHANTUN_PORT} --ipv4-only"
+        echo "    客户端命令: phantun_client --local 127.0.0.1:${WG_PORT} --remote ${SERVER_EXTERNAL_IP}:${PHANTUN_PORT} --ipv4-only"
     fi
     if [ "${DNSCRYPT_ENABLE}" = "y" ]; then
         echo ""
@@ -1045,6 +1040,10 @@ main() {
     check_root
     check_os
     interactive_setup
+
+    log_step "获取服务器公网地址..."
+    SERVER_EXTERNAL_IP=$(curl -4s --max-time 5 ifconfig.me 2>/dev/null || curl -4s --max-time 5 ip.sb 2>/dev/null || hostname -I | awk '{print $1}')
+    log_info "服务器公网地址: ${SERVER_EXTERNAL_IP}"
 
     log_step "检查 Docker..."
     check_docker
