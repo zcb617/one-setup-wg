@@ -17,3 +17,6 @@
 [submodule "vendor/wireguard-apple-phantun-dns"]
 	path = vendor/wireguard-apple-phantun-dns
 	url = git@github.com:zcb617/wireguard-apple-phantun-dns.git
+[submodule "vendor/openwrt_script"]
+	path = vendor/openwrt_script
+	url = git@git.jxrjkf.cn:zcb617/openwrt_script.git
