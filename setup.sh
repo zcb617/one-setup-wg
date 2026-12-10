@@ -37,6 +37,12 @@ DEFAULT_DNSCRYPT_NAME="dns.local"
 DEFAULT_DNSCRYPT_PORT="25116"
 DEFAULT_DNSCRYPT_UPSTREAM="8.8.8.8"
 
+# iptables 后端会在宿主机检测后赋值，并写入容器内执行的脚本。
+HOST_IPTABLES_BACKEND="nft"
+IPTABLES_CMD="iptables-nft"
+IP6TABLES_CMD="ip6tables-nft"
+PHANTUN_USE_NFT_BACKEND="1"
+
 # ========================= 颜色输出 =========================
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -218,7 +224,12 @@ install_docker() {
     # 1. 卸载旧版本
     log_info "清理旧版本 Docker..."
     for pkg in docker.io docker-doc docker-compose docker-compose-v2 podman-docker containerd runc; do
-        apt-get remove -y "$pkg" 2>/dev/null || true
+        if dpkg -s "$pkg" >/dev/null 2>&1; then
+            log_info "卸载旧包: $pkg"
+            apt-get remove -y "$pkg"
+        else
+            log_info "$pkg 未安装，跳过"
+        fi
     done
 
     # 2. 安装依赖
@@ -227,15 +238,15 @@ install_docker() {
 
     # 3. 添加 Docker GPG 密钥
     install -m 0755 -d /etc/apt/keyrings
-    rm -f /etc/apt/keyrings/docker.gpg 2>/dev/null || true
+    rm -f /etc/apt/keyrings/docker.gpg 
     curl -fsSL "https://download.docker.com/linux/${OS_ID}/gpg" | \
-        gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg 2>/dev/null
+        gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg 
     chmod a+r /etc/apt/keyrings/docker.gpg
     log_info "Docker GPG 密钥已添加"
 
     # 4. 添加 Docker 源（DEB822 格式）
     local sources_file="/etc/apt/sources.list.d/docker.sources"
-    rm -f "$sources_file" 2>/dev/null || true
+    rm -f "$sources_file" 
     cat > "$sources_file" << EOF
 Types: deb
 URIs: https://download.docker.com/linux/${OS_ID}
@@ -273,9 +284,9 @@ setup_docker_repo() {
 
     # 添加 GPG 密钥
     install -m 0755 -d /etc/apt/keyrings
-    rm -f /etc/apt/keyrings/docker.gpg 2>/dev/null || true
+    rm -f /etc/apt/keyrings/docker.gpg 
     curl -fsSL "https://download.docker.com/linux/${OS_ID}/gpg" | \
-        gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg 2>/dev/null
+        gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg 
     chmod a+r /etc/apt/keyrings/docker.gpg
 
     # 添加源（DEB822 格式）
@@ -323,6 +334,36 @@ check_docker() {
     fi
 }
 
+# ========================= iptables 后端检测 =========================
+detect_host_iptables_backend() {
+    log_step "检测宿主机 iptables 后端..."
+
+    local version alt_value
+    version="$(iptables --version 2>/dev/null || true)"
+    alt_value="$(update-alternatives --query iptables 2>/dev/null | awk '/^Value:/ {print $2; exit}' || true)"
+
+    if echo "$version" | grep -qi "legacy" || echo "$alt_value" | grep -qi "legacy"; then
+        HOST_IPTABLES_BACKEND="legacy"
+        IPTABLES_CMD="iptables-legacy"
+        IP6TABLES_CMD="ip6tables-legacy"
+        PHANTUN_USE_NFT_BACKEND="0"
+    elif echo "$version" | grep -qiE "nf_tables|nft" || echo "$alt_value" | grep -qi "nft"; then
+        HOST_IPTABLES_BACKEND="nft"
+        IPTABLES_CMD="iptables-nft"
+        IP6TABLES_CMD="ip6tables-nft"
+        PHANTUN_USE_NFT_BACKEND="1"
+    else
+        HOST_IPTABLES_BACKEND="nft"
+        IPTABLES_CMD="iptables-nft"
+        IP6TABLES_CMD="ip6tables-nft"
+        PHANTUN_USE_NFT_BACKEND="1"
+        log_warn "无法明确识别宿主机 iptables 后端，默认按 nft 处理"
+    fi
+
+    log_info "宿主机 iptables 后端: ${HOST_IPTABLES_BACKEND} (${version:-unknown})"
+    log_info "容器内将使用: ${IPTABLES_CMD} / ${IP6TABLES_CMD}"
+}
+
 # ========================= 宿主机初始化 =========================
 setup_rt_tables() {
     local rt_dir="/etc/iproute2/rt_tables.d"
@@ -337,6 +378,114 @@ setup_rt_tables() {
     fi
 }
 
+# 在启用 Phantun 时设置服务端 UDP 接收缓冲下限，并持久化保留的实际值。
+setup_phantun_udp_buffers() {
+    if [ "${PHANTUN_ENABLE:-n}" != "y" ]; then
+        return 0
+    fi
+
+    local conf="/etc/sysctl.d/90-phantun.conf"
+    local target_default=4194304
+    local target_max=8388608
+    local live_default live_max persisted_values temp_file
+
+    if ! live_default=$(sysctl -n net.core.rmem_default 2>/dev/null); then
+        log_error "读取 net.core.rmem_default 运行值失败"
+        return 1
+    fi
+    if [[ ! "$live_default" =~ ^[0-9]+$ ]]; then
+        log_error "net.core.rmem_default 运行值不是非负十进制整数: ${live_default}"
+        return 1
+    fi
+    if ! live_max=$(sysctl -n net.core.rmem_max 2>/dev/null); then
+        log_error "读取 net.core.rmem_max 运行值失败"
+        return 1
+    fi
+    if [[ ! "$live_max" =~ ^[0-9]+$ ]]; then
+        log_error "net.core.rmem_max 运行值不是非负十进制整数: ${live_max}"
+        return 1
+    fi
+
+    if awk -v value="$live_default" -v target="$target_default" 'BEGIN { exit !(value + 0 > target + 0) }'; then
+        target_default="$live_default"
+    fi
+    if awk -v value="$live_max" -v target="$target_max" 'BEGIN { exit !(value + 0 > target + 0) }'; then
+        target_max="$live_max"
+    fi
+
+    if [ -f "$conf" ]; then
+        if ! persisted_values=$(awk -v current_default="$target_default" -v current_max="$target_max" '
+            {
+                line = $0
+                sub(/^[[:space:]]*/, "", line)
+                if (line == "" || line ~ /^#/) {
+                    next
+                }
+                equals = index(line, "=")
+                if (equals == 0) {
+                    next
+                }
+                key = substr(line, 1, equals - 1)
+                value = substr(line, equals + 1)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+                sub(/[[:space:]]*#.*/, "", value)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+                if (value !~ /^[0-9]+$/) {
+                    next
+                }
+                if (key == "net.core.rmem_default" && value + 0 > current_default + 0) {
+                    current_default = value
+                }
+                if (key == "net.core.rmem_max" && value + 0 > current_max + 0) {
+                    current_max = value
+                }
+            }
+            END {
+                printf "%s\t%s\n", current_default, current_max
+            }
+        ' "$conf"); then
+            log_error "读取 Phantun 持久化配置失败: ${conf}"
+            return 1
+        fi
+        IFS=$'\t' read -r target_default target_max <<< "$persisted_values"
+    fi
+
+    if awk -v value="$target_default" -v target="$target_max" 'BEGIN { exit !(value + 0 > target + 0) }'; then
+        target_max="$target_default"
+    fi
+
+    if ! sysctl -w "net.core.rmem_max=${target_max}" >/dev/null; then
+        log_error "设置 net.core.rmem_max=${target_max} 失败"
+        return 1
+    fi
+    if ! sysctl -w "net.core.rmem_default=${target_default}" >/dev/null; then
+        log_error "设置 net.core.rmem_default=${target_default} 失败"
+        return 1
+    fi
+
+    if ! mkdir -p "$(dirname "$conf")"; then
+        log_error "创建 sysctl 配置目录失败: $(dirname "$conf")"
+        return 1
+    fi
+    if ! temp_file=$(mktemp "${conf}.tmp.XXXXXX"); then
+        log_error "创建 Phantun sysctl 临时配置失败: ${conf}"
+        return 1
+    fi
+    if ! printf '# Phantun 服务端 UDP 接收缓冲配置\nnet.core.rmem_max=%s\nnet.core.rmem_default=%s\n' "$target_max" "$target_default" > "$temp_file"; then
+        log_error "写入 Phantun sysctl 临时配置失败: ${temp_file}"
+        rm -f "$temp_file" || true
+        return 1
+    fi
+    if ! mv -f "$temp_file" "$conf"; then
+        log_error "替换 Phantun sysctl 持久化配置失败: ${conf}"
+        rm -f "$temp_file" || true
+        return 1
+    fi
+
+    log_info "已设置 Phantun UDP 接收缓冲: net.core.rmem_max=${target_max}, net.core.rmem_default=${target_default}; 已持久化到 ${conf}"
+}
+
+# 配置宿主机运行 WireGuard 所需的标记路由与 IP 转发参数。
 setup_host_sysctl() {
     # host 网络模式下，必须在宿主机设置 sysctl
     if sysctl -w net.ipv4.conf.all.src_valid_mark=1 2>/dev/null; then
@@ -356,6 +505,73 @@ setup_host_sysctl() {
         echo "net.ipv4.ip_forward=1" >> /etc/sysctl.d/99-wireguard.conf
         log_info "已开启 IP 转发"
     fi
+
+    setup_phantun_udp_buffers
+}
+
+# 为宿主机 WireGuard 策略路由创建 networkd 防清理配置。
+setup_host_networkd_policy() {
+    local conf="/etc/systemd/networkd.conf.d/90-one-step-wg-policy.conf"
+    local content='# Managed by one-step-wg: preserve WireGuard policy routing rules
+[Network]
+ManageForeignRoutingPolicyRules=no
+'
+    local systemd_version
+    local temp_file=""
+
+    if ! command -v systemctl >/dev/null 2>&1 || ! systemctl cat systemd-networkd.service >/dev/null 2>&1; then
+        log_info "未检测到 systemd-networkd.service，跳过宿主机策略路由保护配置"
+        return 0
+    fi
+
+    if ! systemd_version=$( (set -o pipefail; systemctl --version 2>/dev/null | awk 'NR==1 {print $2;exit}') ); then
+        log_warn "无法读取 systemd 版本，跳过 networkd 策略路由保护配置"
+        return 0
+    fi
+    if [[ ! "$systemd_version" =~ ^[0-9]+$ ]] || (( 10#$systemd_version < 249 )); then
+        log_warn "systemd 版本不支持 ManageForeignRoutingPolicyRules，跳过 networkd 策略路由保护配置"
+        return 0
+    fi
+
+    if [ -L "$conf" ] || { [ -e "$conf" ] && [ ! -f "$conf" ]; }; then
+        log_error "networkd 策略路由配置路径不是普通文件，保留原路径: ${conf}"
+        return 1
+    fi
+
+    if [ -f "$conf" ]; then
+        if printf '%s' "$content" | cmp -s - "$conf"; then
+            log_info "宿主机策略路由保护配置已存在: ${conf}"
+            return 0
+        fi
+        log_error "同名 networkd 配置是外部配置，保留原文件: ${conf}"
+        return 1
+    fi
+
+    if ! mkdir -p "${conf%/*}"; then
+        log_error "创建 networkd 配置目录失败: ${conf%/*}"
+        return 1
+    fi
+    if ! temp_file=$(mktemp "${conf}.XXXXXX"); then
+        log_error "创建 networkd 临时配置失败: ${conf}"
+        return 1
+    fi
+    if ! printf '%s' "$content" > "$temp_file"; then
+        log_error "写入 networkd 临时配置失败: ${temp_file}"
+        rm -f -- "$temp_file" || true
+        return 1
+    fi
+    if ! chmod 644 "$temp_file"; then
+        log_error "设置 networkd 配置权限失败: ${temp_file}"
+        rm -f -- "$temp_file" || true
+        return 1
+    fi
+    if ! mv -- "$temp_file" "$conf"; then
+        log_error "安装 networkd 策略路由配置失败: ${conf}"
+        rm -f -- "$temp_file" || true
+        return 1
+    fi
+
+    log_info "已创建宿主机策略路由保护配置: ${conf}；下次网络服务启动时读取"
 }
 
 # ========================= 生成文件 =========================
@@ -387,14 +603,14 @@ generate_wg_configs() {
 
     # 生成服务器密钥对（使用容器内 wg 工具，宿主机无需安装 wireguard-tools）
     local server_privkey server_pubkey
-    server_privkey=$(docker run --rm --entrypoint wg zcb617/one-step-wg:0.0.4 genkey)
-    server_pubkey=$(echo "$server_privkey" | docker run --rm --entrypoint wg -i zcb617/one-step-wg:0.0.4 pubkey)
+    server_privkey=$(docker run --rm --entrypoint wg zcb617/one-step-wg:0.0.6 genkey)
+    server_pubkey=$(echo "$server_privkey" | docker run --rm --entrypoint wg -i zcb617/one-step-wg:0.0.6 pubkey)
 
     # 生成初始客户端密钥对
     local client_privkey client_pubkey client_psk client_ip
-    client_privkey=$(docker run --rm --entrypoint wg zcb617/one-step-wg:0.0.4 genkey)
-    client_pubkey=$(echo "$client_privkey" | docker run --rm --entrypoint wg -i zcb617/one-step-wg:0.0.4 pubkey)
-    client_psk=$(docker run --rm --entrypoint wg zcb617/one-step-wg:0.0.4 genpsk)
+    client_privkey=$(docker run --rm --entrypoint wg zcb617/one-step-wg:0.0.6 genkey)
+    client_pubkey=$(echo "$client_privkey" | docker run --rm --entrypoint wg -i zcb617/one-step-wg:0.0.6 pubkey)
+    client_psk=$(docker run --rm --entrypoint wg zcb617/one-step-wg:0.0.6 genpsk)
     client_ip="${WG_SUBNET%.*}.2"
 
     # 保存密钥信息
@@ -490,7 +706,7 @@ Address = ${WG_SERVER_CIDR}
 ListenPort = ${WG_PORT}
 PrivateKey = ${server_privkey}
 MTU = ${WG_MTU}
-Table = ${TABLE_NAME}
+Table = ${TABLE_ID}
 SaveConfig = true
 PostUp = /etc/wireguard/up.d/0000wg0
 PreDown = /etc/wireguard/pre-down.d/0000wg0
@@ -525,27 +741,31 @@ generate_up_script() {
 # WireGuard up 脚本 - 配置 NAT 和路由
 WG_SUBNET="${WG_SUBNET}"
 NAT_IFACE="\$(ip route show default | awk '/default/ {print \$5; exit}')"
+IPTABLES_CMD="${IPTABLES_CMD}"
+IP6TABLES_CMD="${IP6TABLES_CMD}"
+IPTABLES_BACKEND="\$("\${IPTABLES_CMD}" --version 2>/dev/null | awk '{print \$2, \$3}')"
 
-echo "[wg-up] Configuring NAT and routing for \${WG_SUBNET} via \${NAT_IFACE}"
+echo "[wg-up] Configuring NAT and routing for \${WG_SUBNET} via \${NAT_IFACE} (\${IPTABLES_BACKEND})"
 
 # iptables NAT 规则（幂等：先检查再添加）
-iptables -t nat -C POSTROUTING -s \${WG_SUBNET} -o \${NAT_IFACE} -j MASQUERADE 2>/dev/null || \\
-  iptables -t nat -A POSTROUTING -s \${WG_SUBNET} -o \${NAT_IFACE} -j MASQUERADE
-iptables -C FORWARD -i wg0 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i wg0 -j ACCEPT
-iptables -C FORWARD -o wg0 -j ACCEPT 2>/dev/null || iptables -A FORWARD -o wg0 -j ACCEPT
+"\${IPTABLES_CMD}" -t nat -C POSTROUTING -s \${WG_SUBNET} -o \${NAT_IFACE} -j MASQUERADE 2>/dev/null || \\
+  "\${IPTABLES_CMD}" -t nat -A POSTROUTING -s \${WG_SUBNET} -o \${NAT_IFACE} -j MASQUERADE
 
 # TCP MSS clamping（防止隧道内 TCP 握手问题）
-iptables -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-ip6tables -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || ip6tables -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+"\${IPTABLES_CMD}" -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || "\${IPTABLES_CMD}" -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+"\${IP6TABLES_CMD}" -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || "\${IP6TABLES_CMD}" -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+
+"\${IPTABLES_CMD}" -C FORWARD -i wg0 -j ACCEPT 2>/dev/null || "\${IPTABLES_CMD}" -A FORWARD -i wg0 -j ACCEPT
+"\${IPTABLES_CMD}" -C FORWARD -o wg0 -j ACCEPT 2>/dev/null || "\${IPTABLES_CMD}" -A FORWARD -o wg0 -j ACCEPT
 
 # ip route: 客户端 IP 段加入自定义路由表
-ip route add \${WG_SUBNET} dev wg0 table ${TABLE_ID} 2>/dev/null || true
+ip route add \${WG_SUBNET} dev wg0 table ${TABLE_ID} 
 
-echo "[wg-up] Done"
 UPSCRIPT
 
     # 添加 ip rule（确保流量能使用自定义路由表，幂等检查）
     echo "ip rule show | grep -q \"table ${TABLE_ID}\" || ip rule add from 0.0.0.0/0 table ${TABLE_ID}" >> "${up_dir}/0000wg0"
+    echo "echo \"[wg-up] Done\"" >> "${up_dir}/0000wg0"
 
     chmod +x "${up_dir}/0000wg0"
     log_info "生成 up.d/0000wg0"
@@ -560,25 +780,28 @@ generate_down_script() {
 # WireGuard down 脚本 - 清理 NAT 和路由
 WG_SUBNET="${WG_SUBNET}"
 NAT_IFACE="\$(ip route show default | awk '/default/ {print \$5; exit}')"
+IPTABLES_CMD="${IPTABLES_CMD}"
+IP6TABLES_CMD="${IP6TABLES_CMD}"
+IPTABLES_BACKEND="\$("\${IPTABLES_CMD}" --version 2>/dev/null | awk '{print \$2, \$3}')"
 
-echo "[wg-down] Cleaning up NAT and routing for \${WG_SUBNET}"
+echo "[wg-down] Cleaning up NAT and routing for \${WG_SUBNET} (\${IPTABLES_BACKEND})"
 
 # 清理 iptables
-iptables -t nat -D POSTROUTING -s \${WG_SUBNET} -o \${NAT_IFACE} -j MASQUERADE 2>/dev/null
-iptables -D FORWARD -i wg0 -j ACCEPT 2>/dev/null
-iptables -D FORWARD -o wg0 -j ACCEPT 2>/dev/null
+"\${IPTABLES_CMD}" -t nat -D POSTROUTING -s \${WG_SUBNET} -o \${NAT_IFACE} -j MASQUERADE 2>/dev/null
+"\${IPTABLES_CMD}" -D FORWARD -i wg0 -j ACCEPT 2>/dev/null
+"\${IPTABLES_CMD}" -D FORWARD -o wg0 -j ACCEPT 2>/dev/null
 
 # 清理 TCP MSS clamping
-iptables -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
-ip6tables -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
+"\${IPTABLES_CMD}" -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
+"\${IP6TABLES_CMD}" -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
 
 # 清理 ip route
-ip route del \${WG_SUBNET} dev wg0 table ${TABLE_ID} 2>/dev/null
+ip route del \${WG_SUBNET} dev wg0 table ${TABLE_ID} 
 
-echo "[wg-down] Done"
 DOWNSCRIPT
 
     echo "ip rule show | grep -q \"table ${TABLE_ID}\" && ip rule del from 0.0.0.0/0 table ${TABLE_ID}" >> "${down_dir}/0000wg0"
+    echo "echo \"[wg-down] Done\"" >> "${down_dir}/0000wg0"
 
     chmod +x "${down_dir}/0000wg0"
     log_info "生成 pre-down.d/0000wg0"
@@ -592,8 +815,22 @@ generate_docker_compose() {
     cat > "${DEPLOY_DIR}/docker-compose.yml" << EOF
 services:
   wireguard:
-    image: zcb617/one-step-wg:0.0.4
+    image: zcb617/one-step-wg:0.0.6
     container_name: wireguard
+    entrypoint:
+      - /bin/sh
+      - -lc
+      - |
+        if [ "${HOST_IPTABLES_BACKEND}" = "legacy" ]; then
+          update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1 || true
+          update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy >/dev/null 2>&1 || true
+        else
+          update-alternatives --set iptables /usr/sbin/iptables-nft >/dev/null 2>&1 || true
+          update-alternatives --set ip6tables /usr/sbin/ip6tables-nft >/dev/null 2>&1 || true
+        fi
+        rm -f /tmp/wg-shutdown
+        exec /entrypoint.sh
+      - wireguard-entrypoint
     cap_add:
       - NET_ADMIN
       - SYS_MODULE
@@ -613,7 +850,7 @@ services:
     restart: unless-stopped
 
   wg-gen-web:
-    image: zcb617/wg-gen-web:0.0.3
+    image: zcb617/wg-gen-web:0.0.5
     container_name: wg-gen-web
     environment:
       - WG_CONF_DIR=/config
@@ -642,14 +879,34 @@ EOF
         cat >> "${DEPLOY_DIR}/docker-compose.yml" << EOF
 
   phantun:
-    image: zcb617/phantun:0.8.1
+    image: zcb617/phantun:0.8.1-reconnect.4
     container_name: phantun
     privileged: true
     network_mode: host
     environment:
-      - USE_IPTABLES_NFT_BACKEND=0
+      - IPTABLES_BACKEND=${HOST_IPTABLES_BACKEND}
+      - USE_IPTABLES_NFT_BACKEND=${PHANTUN_USE_NFT_BACKEND}
       - RUST_LOG=INFO
-    command: phantun-server --local ${PHANTUN_PORT} --remote 127.0.0.1:${WG_PORT} --ipv4-only
+    entrypoint:
+      - /bin/sh
+      - -lc
+      - |
+        if [ "${HOST_IPTABLES_BACKEND}" = "legacy" ]; then
+          update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1 || true
+          update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy >/dev/null 2>&1 || true
+        else
+          update-alternatives --set iptables /usr/sbin/iptables-nft >/dev/null 2>&1 || true
+          update-alternatives --set ip6tables /usr/sbin/ip6tables-nft >/dev/null 2>&1 || true
+        fi
+        exec /usr/local/bin/phantun.sh "\$@"
+      - phantun-entrypoint
+    command:
+      - phantun-server
+      - --local
+      - "${PHANTUN_PORT}"
+      - --remote
+      - "127.0.0.1:${WG_PORT}"
+      - --ipv4-only
     restart: unless-stopped
     depends_on:
       - wireguard
@@ -686,14 +943,24 @@ patch_wg0_conf() {
     sed -i '/^PreUp = $/d' "$conf_file"
     sed -i '/^PostDown = $/d' "$conf_file"
 
-    # 添加 Table（如缺失）
-    if ! grep -q "^Table = " "$conf_file"; then
-        sed -i '/^\[Interface\]$/a Table = '${TABLE_NAME} "$conf_file"
+    # 补回 wg-gen-web 可能覆盖掉的关键指令。
+    # 这里按相反顺序插入，保证最终在 [Interface] 下的顺序稳定。
+    if ! grep -q "^PreDown = /etc/wireguard/pre-down.d/0000wg0$" "$conf_file"; then
+        sed -i '/^\[Interface\]$/a PreDown = /etc/wireguard/pre-down.d/0000wg0' "$conf_file"
+    fi
+
+    if ! grep -q "^PostUp = /etc/wireguard/up.d/0000wg0$" "$conf_file"; then
+        sed -i '/^\[Interface\]$/a PostUp = /etc/wireguard/up.d/0000wg0' "$conf_file"
     fi
 
     # 添加 SaveConfig（如缺失）
     if ! grep -q "^SaveConfig = " "$conf_file"; then
         sed -i '/^\[Interface\]$/a SaveConfig = true' "$conf_file"
+    fi
+
+    # 添加 Table（如缺失）
+    if ! grep -q "^Table = " "$conf_file"; then
+        sed -i '/^\[Interface\]$/a Table = '${TABLE_ID} "$conf_file"
     fi
 
     log_info "已修正 wg0.conf"
@@ -792,12 +1059,22 @@ verify_deployment() {
         echo -e "${YELLOW}未找到 (PostUp 可能还未执行)${NC}"
     fi
 
-    # 检查 iptables
+    # 检查 iptables / nft 后端
     echo -n "  iptables MASQUERADE: "
-    if iptables -t nat -L POSTROUTING -n 2>/dev/null | grep -q "MASQUERADE"; then
-        echo -e "${GREEN}存在${NC}"
+    local iptables_found=""
+    local iptables_backend=""
+    for cmd in "${IPTABLES_CMD}" iptables iptables-nft iptables-legacy; do
+        if command -v "$cmd" >/dev/null 2>&1 && \
+           "$cmd" -t nat -L POSTROUTING -n 2>/dev/null | grep -q "MASQUERADE"; then
+            iptables_found="yes"
+            iptables_backend="$cmd"
+            break
+        fi
+    done
+    if [ -n "$iptables_found" ]; then
+        echo -e "${GREEN}存在${NC} (${iptables_backend})"
     else
-        echo -e "${YELLOW}未找到 (PostUp 可能还未执行)${NC}"
+        echo -e "${YELLOW}未找到 (PostUp 可能还未执行，或规则在其他后端)${NC}"
     fi
 
     # 检查 wg-api (通过 wireguard 容器网络命名空间访问)
@@ -857,6 +1134,12 @@ verify_deployment() {
         echo "  Phantun 已启用:"
         echo "    TCP 端口: ${PHANTUN_PORT} (fake TCP -> UDP ${WG_PORT})"
         echo "    客户端命令: phantun_client --local 127.0.0.1:${WG_PORT} --remote ${SERVER_EXTERNAL_IP}:${PHANTUN_PORT} --ipv4-only"
+        echo "    Linux 客户端 UDP 接收缓冲建议（在客户端宿主机配置）："
+        echo "    配置文件：/etc/sysctl.d/90-phantun.conf"
+        echo "    net.core.rmem_max=8388608"
+        echo "    net.core.rmem_default=4194304"
+        echo "    应用：sudo sysctl -p /etc/sysctl.d/90-phantun.conf"
+        echo "    已有更大的值请保留；已运行的客户端需重启 Phantun，让新 socket 使用配置。"
     fi
     if [ "${DNSCRYPT_ENABLE}" = "y" ]; then
         echo ""
@@ -914,13 +1197,13 @@ show_download_info() {
 
     echo ""
     if [ "${PHANTUN_ENABLE:-n}" = "y" ] && [ "${DNSCRYPT_ENABLE:-n}" = "y" ]; then
-        echo "  下载后，将 wg-api.tar、wg-gen-web.tar、one-step-wg.tar、phantun.tar 和 dnscrypt-server.tar 放到："
+        echo "  下载后，将 wg-api.tar、wg-gen-web.tar、one-step-wg-0.0.6.tar、phantun.tar 和 dnscrypt-server.tar 放到："
     elif [ "${PHANTUN_ENABLE:-n}" = "y" ]; then
-        echo "  下载后，将 wg-api.tar、wg-gen-web.tar、one-step-wg.tar 和 phantun.tar 放到："
+        echo "  下载后，将 wg-api.tar、wg-gen-web.tar、one-step-wg-0.0.6.tar 和 phantun.tar 放到："
     elif [ "${DNSCRYPT_ENABLE:-n}" = "y" ]; then
-        echo "  下载后，将 wg-api.tar、wg-gen-web.tar、one-step-wg.tar 和 dnscrypt-server.tar 放到："
+        echo "  下载后，将 wg-api.tar、wg-gen-web.tar、one-step-wg-0.0.6.tar 和 dnscrypt-server.tar 放到："
     else
-        echo "  下载后，将 wg-api.tar、wg-gen-web.tar 和 one-step-wg.tar 放到："
+        echo "  下载后，将 wg-api.tar、wg-gen-web.tar 和 one-step-wg-0.0.6.tar 放到："
     fi
     echo "    ${target_dir}"
     echo ""
@@ -939,23 +1222,23 @@ load_images() {
         missing_images+=("james/wg-api:latest|wg-api.tar")
     fi
 
-    if docker image inspect "zcb617/wg-gen-web:0.0.3" &>/dev/null; then
-        log_info "zcb617/wg-gen-web:0.0.3 已存在"
+    if docker image inspect "zcb617/wg-gen-web:0.0.5" &>/dev/null; then
+        log_info "zcb617/wg-gen-web:0.0.5 已存在"
     else
-        missing_images+=("zcb617/wg-gen-web:0.0.3|wg-gen-web.tar")
+        missing_images+=("zcb617/wg-gen-web:0.0.5|wg-gen-web.tar")
     fi
 
-    if docker image inspect "zcb617/one-step-wg:0.0.4" &>/dev/null; then
-        log_info "zcb617/one-step-wg:0.0.4 已存在"
+    if docker image inspect "zcb617/one-step-wg:0.0.6" &>/dev/null; then
+        log_info "zcb617/one-step-wg:0.0.6 已存在"
     else
-        missing_images+=("zcb617/one-step-wg:0.0.4|one-step-wg.tar")
+        missing_images+=("zcb617/one-step-wg:0.0.6|one-step-wg-0.0.6.tar")
     fi
 
     if [ "${PHANTUN_ENABLE}" = "y" ]; then
-        if docker image inspect "zcb617/phantun:0.8.1" &>/dev/null; then
-            log_info "zcb617/phantun:0.8.1 已存在"
+        if docker image inspect "zcb617/phantun:0.8.1-reconnect.4" &>/dev/null; then
+            log_info "zcb617/phantun:0.8.1-reconnect.4 已存在"
         else
-            missing_images+=("zcb617/phantun:0.8.1|phantun.tar")
+            missing_images+=("zcb617/phantun:0.8.1-reconnect.4|phantun.tar")
         fi
     fi
 
@@ -977,9 +1260,10 @@ load_images() {
     for entry in "${missing_images[@]}"; do
         local tag="${entry%%|*}"
         local tar="${entry##*|}"
-        if [ -f "${IMAGE_DIR}/${tar}" ]; then
-            log_info "发现 ${IMAGE_DIR}/${tar}，正在加载..."
-            docker load -i "${IMAGE_DIR}/${tar}"
+        local tar_path="${IMAGE_DIR}/${tar}"
+        if [ -f "$tar_path" ]; then
+            log_info "发现 ${tar_path}，正在加载..."
+            docker load -i "$tar_path"
             if ! docker image inspect "$tag" &>/dev/null; then
                 log_error "加载 $tar 失败"
                 exit 1
@@ -1012,9 +1296,9 @@ load_images() {
             local tag=""
             case "$tar" in
                 wg-api.tar) tag="james/wg-api:latest" ;;
-                wg-gen-web.tar) tag="zcb617/wg-gen-web:0.0.3" ;;
-                one-step-wg.tar) tag="zcb617/one-step-wg:0.0.4" ;;
-                phantun.tar) tag="zcb617/phantun:0.8.1" ;;
+                wg-gen-web.tar) tag="zcb617/wg-gen-web:0.0.5" ;;
+                one-step-wg-0.0.6.tar) tag="zcb617/one-step-wg:0.0.6" ;;
+                phantun.tar) tag="zcb617/phantun:0.8.1-reconnect.4" ;;
                 dnscrypt-server.tar) tag="jedisct1/dnscrypt-server:latest" ;;
             esac
             log_info "正在拉取 $tag ..."
@@ -1048,6 +1332,8 @@ main() {
     log_step "检查 Docker..."
     check_docker
 
+    detect_host_iptables_backend
+
     load_images
 
     log_step "初始化路由表..."
@@ -1068,10 +1354,13 @@ main() {
             bash -x "${SCRIPT_DIR}/uninstall.sh" --force
         else
             log_warn "下载卸载脚本失败，尝试直接停止容器..."
-            (cd "$DEPLOY_DIR" 2>/dev/null && $COMPOSE_CMD down -v --remove-orphans 2>/dev/null) || true
-            ip link del wg0 2>/dev/null || true
+            (cd "$DEPLOY_DIR" 2>/dev/null && $COMPOSE_CMD down -v --remove-orphans 2>/dev/null) 
+            ip link del wg0 
         fi
     fi
+
+    log_step "配置宿主机策略路由保护..."
+    setup_host_networkd_policy
 
     log_step "生成配置文件..."
     mkdir -p "${DEPLOY_DIR}"

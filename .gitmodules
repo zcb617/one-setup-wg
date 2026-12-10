@@ -4,3 +4,19 @@
 [submodule "vendor/phantun"]
 	path = vendor/phantun
 	url = git@github.com:zcb617/phantun-include-nettools.git
+[submodule "vendor/wireguard-win-phantun-dns"]
+	path = vendor/wireguard-win-phantun-dns
+	url = git@github.com:zcb617/wireguard-win-phantun-dns.git
+[submodule "vendor/phantun-client-win"]
+	path = vendor/phantun-client-win
+	url = git@github.com:zcb617/phantun-client-win.git
+[submodule "vendor/phantun-client-mac"]
+	path = vendor/phantun-client-mac
+	url = git@github.com:zcb617/phantun-client-mac.git
+	branch = master
+[submodule "vendor/wireguard-apple-phantun-dns"]
+	path = vendor/wireguard-apple-phantun-dns
+	url = git@github.com:zcb617/wireguard-apple-phantun-dns.git
+[submodule "vendor/openwrt_script"]
+	path = vendor/openwrt_script
+	url = git@git.jxrjkf.cn:zcb617/openwrt_script.git

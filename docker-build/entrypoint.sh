@@ -6,13 +6,16 @@ CONF_DIR="/etc/wireguard"
 PURE_CONF="/tmp/wg0.pure.conf"
 SHUTDOWN_FLAG="/tmp/wg-shutdown"
 
+# 容器重启会复用可写层，需要清理上次优雅停止留下的标记。
+rm -f "$SHUTDOWN_FLAG"
+
 # 清理函数：容器收到 docker stop 的 SIGTERM 时执行
 cleanup() {
     echo "[entrypoint] Received shutdown signal, stopping wg0..."
     touch "$SHUTDOWN_FLAG"
-    wg-quick down wg0 2>/dev/null || true
+    wg-quick down wg0 
     # 终止后台 inotifywait 进程
-    pkill -f "inotifywait.*$CONF_DIR" 2>/dev/null || true
+    pkill -f "inotifywait.*$CONF_DIR" 
     exit 0
 }
 trap cleanup SIGTERM SIGINT
@@ -50,12 +53,12 @@ sync_wg0() {
         echo "[entrypoint] Syncing wg0.conf to kernel..."
         if ! wg syncconf wg0 "$PURE_CONF" 2>/dev/null; then
             echo "[entrypoint] wg syncconf failed, trying wg-quick down/up..."
-            wg-quick down wg0 2>/dev/null || true
-            wg-quick up wg0 2>/dev/null || true
+            wg-quick down wg0 
+            wg-quick up wg0 
         fi
     else
         echo "[entrypoint] wg0 not up, starting..."
-        wg-quick up wg0 2>/dev/null || true
+        wg-quick up wg0 
     fi
 }
 
@@ -67,7 +70,7 @@ sync_wg0
     while true; do
         if [ -d "$CONF_DIR" ]; then
             # -m 持续监控模式，监听目录内所有文件的变化
-            inotifywait -m -e modify,close_write,moved_to --format '%f' "$CONF_DIR" 2>/dev/null | while read filename; do
+            inotifywait -m -e modify,close_write,moved_to --format '%f' "$CONF_DIR" 2>/dev/null | while read -r filename; do
                 if [ "$filename" = "wg0.conf" ]; then
                     echo "[entrypoint] Detected wg0.conf change, syncing..."
                     sleep 1  # debounce
